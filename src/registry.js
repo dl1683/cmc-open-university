@@ -6041,6 +6041,16 @@ export const topics = [
     module: () => import('./topics/rdma-queue-pair-work-request-case-study.js'),
   },
   {
+    id: 'bytedance-byteexpress-rdma-case-study',
+    type: 'visualization',
+    buildsOn: ['rdma-queue-pair-work-request-case-study', 'slab-allocator-size-classes', 'roce-pfc-ecn-dcqcn-lossless-fabric-case-study', 'tcp-congestion', 'backpressure', 'tail-latency'],
+    category: 'Systems',
+    title: 'ByteDance ByteExpress RDMA Case Study',
+    summary: 'How ByteDance made RDMA work for training and inference: an allocator that registers memory, shared connections, receive credits, and a software cap on bytes in flight.',
+    tags: ['RDMA', 'ByteDance', 'incast', 'send window', 'receive credits', 'memory registration', 'tail latency'],
+    module: () => import('./topics/bytedance-byteexpress-rdma-case-study.js'),
+  },
+  {
     id: 'gpudirect-rdma-peer-memory-case-study',
     type: 'visualization',
     buildsOn: ['rdma-queue-pair-work-request-case-study', 'gpu-memory-pool-fragmentation-ledger-case-study', 'kv-cache-transfer-fabric-case-study', 'nvlink-nvswitch-gpu-fabric-case-study', 'weka-filesystem-case-study', 'backpressure', 'tail-latency'],
