@@ -212,205 +212,254 @@ export const article = {
     {
       "heading": "How to read the animation",
       "paragraphs": [
-        "The one Push view follows a single 20 KB update from a trainer to a parameter server. Watch the two budgets in the table. Tcr and Scr are credits the trainer and the server have used, and KB is payload in flight. Credits count receive buffers at the other end, and KB counts bytes the sender has outstanding. They move separately.",
+        "The one Push view follows a single 20 KB update from a trainer to a parameter server. Watch the two budgets in the table. Tcr and Scr are credits the trainer and the server have used, counting receive buffers at the other end. KB counts bytes the sender has outstanding. They move separately.",
         "The many Pushes view sends eight of those updates at the same server at once. The message sizes, window sizes and queue arithmetic are illustrative. Only the last frame uses production measurements."
       ]
     },
     {
       "heading": "Why this exists",
       "paragraphs": [
-        "ByteDance trains its recommendation models on hundreds of machines that keep pushing updates, called Pushes, into a shared set of servers. RDMA (Remote Direct Memory Access) is supposed to make that traffic nearly free. The network card writes straight into the other machine's memory, and neither machine's kernel touches the bytes.",
-        "That should have made the slowest Pushes faster. In one production training job, the busiest trainers on ByteDance's TCP cluster finished 99% of their Pushes within 1.03 seconds, a number called the P99. On the RDMA cluster, with the network hardware's own congestion control switched on, P99 was 1.12 seconds.",
-        "Then ByteDance added one rule in software. Each connection may have only so many bytes in flight at a time. P99 Push dropped to 268 milliseconds, 74% below TCP (Huang et al., Table 7).",
-        "The rule lives in ByteExpress, the layer ByteDance built between its RPC framework and the network card. By the time of the study it had run in tens of ByteDance's clusters for over two years, carrying traffic for Toutiao, TikTok and Xigua (Huang et al., 2026). That cap is one of four jobs ByteExpress does that RDMA hardware leaves to software."
+        "ByteDance trains its recommendation models on hundreds of machines that constantly send updates, called Pushes, to a shared set of servers. That's a lot of network traffic, so they moved it to RDMA (Remote Direct Memory Access). With RDMA, the network card writes straight into the other machine's memory and the operating system stays out of it. It's one of the fastest ways to move data between two machines.",
+        "And the slowest Pushes got slower. In one production training job, the busiest machines on regular TCP finished 99% of their Pushes within 1.03 seconds (that number is called the P99). On RDMA, it was 1.12 seconds.",
+        "Then ByteDance added a rule in software, a limit on how many bytes each connection can have in flight at once. P99 dropped to 268 milliseconds, 74% below TCP (Huang et al., Table 7).",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig0_p99.png",
+          "alt": "Bar chart: P99 Push and Fetch latency on TCP, RDMA with hardware protection only, and RDMA with a window",
+          "caption": "The red bars are the surprise. RDMA alone was slower than TCP on both."
+        },
+        "So why would a faster network make things worse, and why would sending less at a time help? The answer starts with the operating system. When you use TCP, the kernel does a lot of work you never see, and that work is what makes it slow. RDMA skips the kernel, which gets rid of the slowness. But some of that work was important, and now it's your problem.",
+        "ByteDance's version of that work is a layer called ByteExpress. By the time they wrote it up, it had been running in tens of clusters for over two years, behind Toutiao, TikTok and Xigua. We'll build it up one missing piece at a time, and by the end you'll see why that limit was needed."
       ]
     },
     {
       "heading": "ByteExpress Cheat Sheet",
       "paragraphs": [
-        "Overall: ByteExpress sits between ByteDance's RPC (remote procedure call) framework and the NIC (network interface card), doing the jobs RDMA hardware leaves to software.",
+        "Overall: RDMA removes the kernel from the network path. ByteExpress takes over four jobs the kernel used to do, and helps with a fifth problem, dead servers:",
         {
           "type": "bullets",
           "items": [
-            "Buffers: An allocator, bemalloc, registers memory with the NIC in large blocks, so every buffer it hands out is NIC-ready.",
-            "Connections: One hardware connection per remote address, shared by every RPC channel to it, with messages cut into fragments and served in turn.",
-            "Receiver room: Credits stop a sender from firing a message the receiver has nowhere to put.",
-            "Network room: A cap on bytes in flight per connection. Without it, RDMA's P99 Push was worse than TCP's.",
-            "Failures: The RPC layer times out, retries, picks another replica, or falls back to TCP.",
-            "Results: Against kernel TCP, training P99 Push 1.03 s → 268 ms, and peak-hour inference P99 fetch 63.1 → 35.5 ms.",
-            "Caveat: One job, the busiest trainers, separate TCP and RDMA clusters, the whole stack against deployed TCP. The allocator is never measured alone in production."
+            "Find memory for incoming data: A custom allocator, bemalloc, hands out memory the network card is already allowed to write to.",
+            "Manage connections: All traffic to the same address shares one connection, and big messages get cut up so they can't block small ones.",
+            "Don't overrun the receiver: The sender tracks credits, one for each message the receiver has room for.",
+            "Don't overrun the network: Each connection has a cap on bytes in flight. This is the rule they added to get to 268 ms.",
+            "Survive failures: ByteExpress notices the dead connection. Archon, the layer above it, retries, switches servers, or falls back to TCP."
           ]
         },
+        "Results: P99 Push in training went from 1.03 s to 268 ms. P99 fetch in live recommendations went from 63.1 to 35.5 ms at peak hour. Both compare the whole system against TCP, and the training number covers the busiest machines in one job.",
         "Let's get into the details."
       ]
     },
     {
-      "heading": "What a Trainer Waits On",
+      "heading": "The Job That Made This Hard",
       "paragraphs": [
-        "ByteDance's recommendation, search and ads systems run on parameter servers (PSs), machines that each hold a slice of a model's parameters. A ranker, the serving worker, splits one user request into parallel sub-requests to many PSs and waits for the slowest. A trainer loops on two calls. Fetch pulls the parameters it needs, and Push sends back its updates. A slow Fetch can leave a trainer waiting, so the authors use P99 as a proxy for communication stalls. They make no claim about training speed.",
-        "Hundreds of trainers run that loop against the same PSs, so many senders hit one server at once. That's called incast.",
-        "Training messages average 20 KB, with a P99 of 50 KB. Every NIC in the production results is a 25 Gbps Mellanox ConnectX-5.",
-        {
-          "type": "note",
-          "label": "Figure",
-          "text": "Paper Fig. 1: rankers and trainers pulling from and pushing to sharded PSs (https://arxiv.org/html/2610.12815v2/system.svg). Credit: Huang et al., arXiv:2610.12815."
-        },
-        "Applications call Archon, ByteDance's RPC framework. Archon calls ByteExpress through socket-like endpoints, one per RPC channel, and ByteExpress drives the NIC through RDMA's verbs API. Applications never see a queue, a key or a remote address.",
-        "Keep one Push in mind, a 20 KB parameter update from a trainer to a PS. With TCP, Archon can hand those bytes to the kernel and move on. With RDMA, a surprising amount has to be in place first."
+        "ByteDance's recommendation models are too big for one machine, so their parameters are split across parameter servers (PSs), each holding a slice. The machines doing the training are called trainers, and they repeat a simple loop. Fetch the parameters you need, compute, then Push your updates back.",
+        "Two things about that loop matter for the rest of this article.",
+        "First, one slow message can hold everything up. A trainer that needs parameters from many servers waits for the slowest one, so the average doesn't tell you much. The P99 gets you a lot closer to what it feels.",
+        "Second, everybody talks to the same servers. The job behind those numbers had 346 trainers and 124 servers, so it's normal for a crowd of trainers to hit one server at the same moment. Network engineers call this incast.",
+        "We'll follow a single Push through the system, a 20 KB update going from one trainer to one server. That's the average message size in ByteDance's training traffic. On the 25 Gbps links they use, 20 KB takes a few microseconds to send, so a Push that takes a whole second is spending nearly all of it waiting for something. To see what RDMA changes for it, we first need to know what happens to it on TCP."
       ]
     },
     {
-      "heading": "What TCP Costs",
+      "heading": "What the Kernel Was Doing for You",
       "paragraphs": [
-        "A TCP receive on Linux takes this path:",
+        "On TCP, our trainer hands its 20 KB to the kernel and moves on. At the server, a lot happens before the application sees those bytes:",
         {
           "type": "bullets",
           "items": [
-            "1. The NIC copies the packet into a kernel buffer by DMA, without the CPU.",
-            "2. An interrupt hands off to the kernel's polling loop.",
-            "3. The kernel runs IP and TCP processing and sends ACKs.",
-            "4. The recv() syscall copies the bytes into your buffer, possibly after waking your thread."
+            "1. The network card (NIC) drops each packet into a buffer the kernel owns.",
+            "2. An interrupt tells the kernel that packets are waiting.",
+            "3. The kernel runs the TCP protocol, putting packets in order and sending acknowledgements.",
+            "4. The application calls recv(), and the kernel copies the bytes into the application's own buffer."
           ]
         },
-        "In a SIGCOMM 2021 experiment with a 100 Gbps NIC and the usual hardware offloads on, Cai et al. got about 42 Gbps per core out of Linux, and copying took roughly half the receiver's CPU cycles (their Figure 1 draws the path).",
-        "With RDMA, the NIC runs the transport, acks and retransmission included, and places incoming data directly in application memory. The CPU's job shrinks to posting work and checking for completions, but it doesn't vanish, since software still allocates buffers and handles every completion. ByteDance saved 10.7% of total CPU at Toutiao's inference peak, mostly kernel time.",
-        "The bigger change is timing. With TCP, you can call recv() after the packet arrives, because the kernel has already found somewhere to put it. With RDMA, the application has to arrange that memory before the packet arrives. Arranging it in advance is what saves the copy, and it hands the application a buffer-management problem the kernel used to own."
+        "That last copy is expensive. In a 2021 study on 100 Gbps hardware, one CPU core could handle about 42 Gbps, and roughly half of the receiver's CPU time went into copying.",
+        "RDMA cuts all of this out. The NIC runs the protocol itself and writes incoming data directly into the application's memory, with no interrupt per packet and no copy. The CPU just asks for transfers and checks when they're done.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig1_stack.png",
+          "alt": "Two stacks side by side: TCP through the operating system kernel, and RDMA through ByteExpress to the network card",
+          "caption": "The big red box is what RDMA gets rid of. The green one is what ByteDance had to write."
+        },
+        "But the kernel was doing more than those four steps show. It always had a buffer ready, so data could show up at any time. It kept track of every connection in ordinary memory, where there's plenty of room. It told senders how much space the receiver had left. And it slowed senders down when the network got crowded.",
+        "Take the kernel away and each of those jobs needs a new owner. The NIC picks up some of the work, and the rest lands on ByteExpress.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig2_jobs.png",
+          "alt": "The four jobs the kernel did on TCP and what ByteExpress does for each on RDMA",
+          "caption": "This is the map for the rest of the article. We're going top to bottom."
+        },
+        "The first job on that list is the most basic one. Before a single byte can arrive, it needs somewhere to go."
       ]
     },
     {
-      "heading": "From Supercomputers to Ethernet",
+      "heading": "Job 1: Finding Memory for the Bytes",
       "paragraphs": [
-        "InfiniBand (spec 1.0 in 2000) brought kernel bypass and a hardware transport to supercomputers, on its own network. RoCE carried that transport over Ethernet in 2010, and over routable UDP/IP from 2014 (overview). Operators kept that Ethernet from dropping packets with PFC, a pause frame a switch sends upstream to stop one class of traffic, and Microsoft's 2016 report found a PFC deadlock and pause-frame storms in production (Guo et al.). DCQCN (2015) added end-to-end rate control so PFC wasn't the only brake (Zhu et al.). ByteDance ran both, and its trainers could still overwhelm the network."
-      ]
-    },
-    {
-      "heading": "One RDMA SEND",
-      "paragraphs": [
-        "The simplest RDMA operation is a SEND, and it already needs three things. The sender names some bytes. The receiver has to have said, ahead of time, where the next message should go. And both sides need to learn when it's done.",
-        "Each connection has a send queue and a receive queue on the NIC, together called a queue pair (QP). To send, you post a work request (WR) pointing at your bytes, then ring the NIC's doorbell, a write that tells it new work is waiting. To receive, the other side posts a receive WR pointing at an empty buffer. These data-path calls (ibv_post_send, ibv_post_recv, ibv_poll_cq) go from user space straight to the NIC. Setup calls, like registering memory, go through the kernel and are far slower (Kong et al., Figure 2 on p.4 draws the split).",
-        "When a WR you marked as signaled finishes, the NIC adds an entry, a CQE, to a completion queue. That entry is an ownership signal. Until it shows up, the NIC may still be reading your buffer, so you can't reuse or free it. One completion also covers the unsignaled WRs posted before it on that queue, so you needn't signal every WR. On the far side, a SEND that lands uses up one posted receive and produces a CQE there, which is how the receiving CPU learns anything arrived.",
-        "In ByteDance's setup, the NIC only touches memory registered with it. Registration pins the pages so the OS can't move them, and gives the NIC the address translations and permissions it needs to reach them.",
-        "If a SEND arrives with no receive posted, the receiving NIC has nowhere to put it. It answers with an RNR (receiver not ready) NAK, the sender's NIC backs off and retries, and if the retries run out the connection can end in an error state (NVIDIA's verbs manual, §7.2.14). So the buffer has to be there first, and making sure of that is software's job."
-      ]
-    },
-    {
-      "heading": "Where the Bytes Land",
-      "paragraphs": [
-        "Registration is what ibv_reg_mr does, and it costs in three ways:",
+        "On TCP, packets land in a kernel buffer first, and their final spot in your program gets picked later, when you call recv(). RDMA skips that stop, so the final spot has to be chosen before the data shows up.",
+        "It also can't be just any memory. Your program works with virtual addresses, and the OS is free to move the physical pages behind them whenever it likes. If it did that while the NIC was mid-write, the data would land in the wrong place. So before the NIC uses a piece of memory, you have to register it. Registration pins the pages so they can't move, and gives the NIC the real addresses along with permission to use them. The sending side has to do this too, because its NIC reads the data straight out of memory.",
+        "The obvious approach is to register a buffer whenever you need one. The problem is the cost. One group measured about 50 microseconds per registration. ByteExpress can exchange an entire 4 KB message in about 5. You'd spend ten times longer preparing the memory than using it.",
+        "So you want to register rarely and reuse what you've registered. There are a few ways to do that, and each one runs into trouble:",
         {
           "type": "bullets",
           "items": [
-            "Time: NP-RDMA's authors measured about 50 µs per registration (Table 1). ByteDance's synthetic benchmark exchanges a whole 4 KB message in about 5 µs.",
-            "NIC cache: The NIC caches registration metadata and page translations, and fetches misses from host memory. Microsoft's NIC had 2K translation entries, enough for 8 MB of 4 KB pages, and FaRM saw small reads slow 4× once more than 16 MB was registered on 4 KB pages (FaRM, Figure 4 on p.5). Fewer, larger registrations shrink the region count but not the per-page translations. Bigger pages fix those.",
-            "Neighbors: On a ConnectX-5, one tenant's deregistration churn cut another tenant on the same NIC from 96.6 to 48 Gbps (Kong et al.)."
+            "Keep a fixed set of registered buffers: This works if you finish with a buffer quickly. ByteDance's applications hold on to received data and pass it between threads, so the buffers don't come back in time.",
+            "Copy data in and out of registered buffers: Now you've brought back the copy you were trying to get rid of.",
+            "Register whatever memory the application uses, and remember it- This one is sneaky. When the application frees that memory, the allocator might give it back to the OS. Later, the same virtual address can point to different physical memory, and the NIC still has the old location."
           ]
         },
-        "So registering per message is out. The other obvious options have trouble too, because message sizes aren't known ahead of time and threads keep received buffers or pass them to other threads:",
+        "In that last one, the allocator knows when memory comes and goes, the NIC doesn't, and nobody tells it. So why not let the allocator handle registration?",
+        "That's what bemalloc does. It's built on rpmalloc, an open-source allocator that already works the way ByteDance needs. rpmalloc asks the OS for memory in big blocks (4 MB, in the paper's example) and cuts them into the small pieces your program asks for. ByteDance added two steps. When bemalloc gets a new block, it registers the whole thing. Before it gives a block back, it unregisters it. Everything cut from that block is ready for the NIC from the start, and when bemalloc gives memory back, the NIC isn't left holding an old address.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig3_buffer.png",
+          "alt": "Lifecycle of a 4 MB bemalloc block: register once, reuse buffers, unregister when empty",
+          "caption": "One registration covers every buffer cut from the block."
+        },
+        "You still pay for registration, but only when the pool grows, and it stops growing pretty quickly. On one of ByteDance's machines, registered memory hit about 2 GB in the first 30 seconds and leveled off around 2.2 GB.",
+        "There's a second benefit, and the paper considers it the main one. Since every buffer is an ordinary allocation, ByteExpress can hand a received buffer straight to the application. The application can keep it as long as it wants, give it to another thread, and free it from there. Nobody has to copy it to be safe.",
+        "The price is memory. The authors report using up to about 50% more than other allocators at peak, and pinned memory can't be swapped out when the machine runs low.",
+        "So the server can now get registered memory cheaply, whenever it needs some. That still doesn't get our Push there, because the memory is on the server and the trainer has no idea where."
+      ]
+    },
+    {
+      "heading": "Getting the Push Into That Memory",
+      "paragraphs": [
+        "ByteExpress moves data in two ways, and they differ in who picks the destination.",
+        "With a SEND, the receiver picks. It leaves some empty buffers with its NIC ahead of time, which is called posting receives. Each incoming SEND uses up the next one in line, and the receiver gets a notification that something arrived.",
+        "With a WRITE, the sender picks. It names an exact address in the other machine's memory, along with a key proving it has permission. The data goes straight there, and the receiver's CPU doesn't find out.",
+        "SENDs suit small messages. For big ones, the receiver would have to leave out buffers large enough for anything that might show up, and most of that space would sit empty. WRITEs avoid this, but the trainer needs an address first. So for our Push, ByteExpress uses both:",
         {
           "type": "bullets",
           "items": [
-            "Fixed receive rings: FaRM's receive rings and HERD's preallocated request slots need rules for when space can be reused, which clashes with handlers that hold on to buffers.",
-            "Copy into pre-registered buffers: That's the copy you left TCP to avoid.",
-            "Cache registrations of arbitrary memory: This breaks when the allocator hands pages back to the OS. A later allocation can get the same virtual address on different physical pages, and the cached registration points the NIC at the wrong memory (Woodall et al., 2006)."
+            "1. The trainer SENDs a short note saying \"I have 20 KB for you.\"",
+            "2. The server gets 20 KB from bemalloc and SENDs back its address and key.",
+            "3. The trainer WRITEs the data into that spot, in pieces of, say, 4 KB (we'll see why it's cut up in a moment).",
+            "4. The last piece goes as a special WRITE that also notifies the server, so it knows the message is complete. The notification uses up one posted receive, like a SEND would."
           ]
         },
-        "So ByteDance made the allocator do the registering.",
-        "bemalloc is rpmalloc, a compact open-source allocator, with two hooks filled in. rpmalloc gets memory from the OS in large blocks (the paper's example is 4 MB) and carves them up. bemalloc's block-allocation callback calls ibv_reg_mr(), its block-release callback calls ibv_dereg_mr(), and the registration lives in the block's metadata. A block is deregistered before it goes back to the OS, so the allocator's own frees can't leave a stale registration behind. GetMR(block) returns the registration in O(1). The paper doesn't say how, but the natural way is to find the block's header from the pointer's address bits, as rpmalloc already does on every free.",
-        "Registration still happens, just rarely. On one inference machine, registered memory reached about 2 GB in the first 30 seconds, crept up to about 2.2 GB and stayed there (Fig. 5, Huang et al.) while the application kept allocating and freeing inside it.",
-        "Once the NIC finishes writing, ByteExpress hands the buffer to the application, which can keep it, pass it to another thread and free it there (rpmalloc already handles cross-thread frees). Send payloads come from bemalloc too. Zero-copy here means no extra copy between application and communication buffers, though serialization may still copy. That freedom, the paper says, is bemalloc's practical value.",
-        "bemalloc costs memory. The authors report peak memory up to about 50% above other allocators, though the largest gap we can find in their Fig. 4 is about 34%, against tcmalloc. Pinned memory can't be swapped, and pool growth still pays for registration."
+        "Every piece goes to its final position, so there's nothing to reassemble and nothing to copy. What you pay is one extra round trip at the start, to ask for the address. If the trainer already has one, it skips the first two steps.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig4_landing.png",
+          "alt": "TCP, SEND, WRITE and notifying WRITE compared by who picks the destination and who is told",
+          "caption": "Who picks the destination, and who gets told. Keep an eye on which ones use up a posted receive, because that comes back later."
+        },
+        "You might wonder why the server doesn't just watch the end of the buffer and wait for it to change. Some earlier systems did that. But certain memory settings let the NIC's writes land out of order, so the end can change before the middle has arrived. The notification only comes once everything before it is visible.",
+        "So now one Push works. But a trainer usually has several messages on the go, to many servers at once, and somebody has to keep track of all those conversations. That's the kernel's second job."
       ]
     },
     {
-      "heading": "Sending a Big Message",
+      "heading": "Job 2: Managing Connections",
       "paragraphs": [
-        "A 20 KB Push won't fit in one of the 1 KB or 4 KB packets ByteDance tested. RDMA's UD (unreliable datagram) transport carries one packet per message, so anything bigger needs fragmentation, reassembly and reliability in software, as in eRPC. RC (reliable connected) carries messages up to 2 GB with the NIC handling reliability, and allows one-sided WRITEs into the peer's memory. At 25 Gbps the two have nearly the same raw throughput, so ByteDance took RC's hardware reliability.",
-        "A WRITE names a remote address plus a remote key (rkey) the receiver handed out, and the receiver's CPU never hears about it. So the sender has to learn the address first:",
+        "Fetch and Push are RPCs, or remote procedure calls, which are function calls that run on another machine. ByteDance's RPC framework sends them through channels, and it keeps several requests going at once. On TCP, every channel got its own connection. That's a comfortable way to work. Channels don't get in each other's way, and the kernel has all of main memory to keep track of them.",
+        "On RDMA, the NIC does the tracking, and it has far less room. It keeps connection details in a small cache on the card. With too many connections, the details stop fitting, and the NIC has to keep fetching them from main memory in the middle of sending.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/photo_nic.jpg",
+          "alt": "Dual-port InfiniBand network card with a large heatsink",
+          "caption": "An RDMA network card. It's an older member of the ConnectX family that ByteDance uses. Photo: Dmitry Nosachev (https://commons.wikimedia.org/wiki/File:Supermicro_AOC-UIBQ-M2_dual_port_InfiniBand_HCA.jpg), CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0)."
+        },
+        "An earlier study saw read throughput drop by about half at 5,000 connections.",
+        "So ByteExpress uses one connection per remote address, and every channel going there shares it. That solves the cache problem and creates a new one.",
+        "Say one channel sends a 1 MB message, and right behind it another channel has a tiny request. On separate connections they'd go out side by side. On a shared one, the tiny request waits for the whole megabyte.",
+        "Cutting messages into pieces fixes this. ByteExpress goes around the channels in turn and sends one piece from each, so the small request waits for a few pieces instead of a megabyte. In ByteDance's test, a small flow sharing with eight large ones averaged about 710 microseconds without this and 27 with it.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig5_hol.png",
+          "alt": "A tiny request stuck behind a 1 MB message, then going second once messages are cut into pieces",
+          "caption": "The tiny request no longer waits for the whole megabyte."
+        },
+        "Smaller pieces make sharing fairer, but each one adds overhead. The faster the link, the more pieces per second you need to fill it, so that overhead starts to matter. Pieces of 2 KB were enough to fill a 25 Gbps link in their tests. A 100 Gbps link needed more than 8 KB.",
+        "There was one more connection problem, and it's a bug I really like. ByteDance gave each shared connection to exactly one thread, so no two threads should have needed the same lock. But with eight threads, throughput fell as they added connections, from about 17 million small messages a second to under 12 million. The locks turned out to be inside the RDMA library. It had no idea each connection belonged to one thread, so it kept locking to be safe. Telling it (through a setting called a thread domain) brought throughput back to around 16.6 million.",
+        "So now lots of channels are sending through one connection. Every short note, and the last piece of every big message, uses up a receive on the server. And the server only posted so many."
+      ]
+    },
+    {
+      "heading": "Job 3: Not Overrunning the Receiver",
+      "paragraphs": [
+        "If the trainer sends more of these messages than the server has posted receives for, there's nowhere to put the extra one. The server's NIC rejects the message and the trainer's NIC tries again. If it runs out of tries, the connection can go down.",
+        "TCP avoids this by having the receiver tell the sender how much space is left. ByteExpress does the same thing with credits. One credit means one posted receive. The trainer spends a credit each time it uses one, and when it's out, it waits.",
+        "Say the server posts 32 receives. The trainer starts with 32 credits. After 16 messages, the server posts 16 fresh receives in one go and sends back 16 credits. It does this at the halfway point because the update takes time to travel, and the server still has 16 receives ready in the meantime. The worst that can happen is that an update arrives late and the trainer waits when it didn't need to.",
+        "There is a cheaper way to do this. Rather than setting aside receives for every connection, the server could keep one shared pool. ByteExpress supports that, but credits stop meaning much. You could hold 16 credits and find that someone else already used the buffers behind them. The shared mode makes do with bigger queues and careful retry settings, which makes running out rare without ruling it out.",
+        "Let's go back to the normal setup and put ourselves in the trainer's position. Our memory is registered, the server gave us an address, and we have credits to spare. As far as we can tell, it's safe to send.",
+        "Every other trainer has checked the same things and reached the same conclusion."
+      ]
+    },
+    {
+      "heading": "Job 4: Not Overrunning the Network",
+      "paragraphs": [
+        "Suppose eight trainers each have a 20 KB Push for the same server, and they all start at once. Every link runs at 25 Gbps. (These are round numbers to show the idea, ignoring packet headers and other traffic.)",
+        "Each trainer needs 6.4 microseconds to put its 20 KB on the wire. In that time, 160 KB heads for the server. The server's own link can only take 20 KB in the same 6.4 microseconds, so up to 140 KB has to wait somewhere. It waits inside the network, in the switch in front of the server.",
+        "The server has room for all of it. The switch is where it piles up, and credits can't see the switch.",
+        "On TCP, the kernel watches for signs of crowding, like lost packets, and sends less when it sees them. RDMA leaves the kernel out, so something else has to do it.",
+        "RDMA networks do come with protection, and it helps to know where it came from. RDMA grew up on InfiniBand, a special network for supercomputers, with its own switches and cables.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/photo_switch.jpg",
+          "alt": "InfiniBand switch with three thick cables plugged in",
+          "caption": "An InfiniBand switch. Photo: ChrisDag (https://commons.wikimedia.org/wiki/File:Infiniband_switch_%26_cables_%282717795166%29.jpg), CC BY 2.0 (https://creativecommons.org/licenses/by/2.0)."
+        },
+        "When companies moved it to ordinary Ethernet, they ran into a mismatch. Ethernet switches drop packets when they fill up, and RDMA's hardware handles drops badly. So the industry added two protections:",
         {
           "type": "bullets",
           "items": [
-            "1. The sender SENDs a request carrying the length.",
-            "2. The receiver allocates the destination with bemalloc and SENDs back its address and rkey. That costs one round trip.",
-            "3. The sender WRITEs fragments to p, p+S, p+2S..., so the message lands contiguous and nothing reassembles it.",
-            "4. The last fragment is a WRITE_WITH_IMM."
+            "PFC (Priority Flow Control), the emergency stop: When a switch is about to run out of space, it tells whoever is sending to it to pause.",
+            "DCQCN (Data Center Quantized Congestion Notification), the early warning- When a queue starts to build, the switch marks passing packets. The receiver sees the marks and tells the sender, and the sender's NIC slows down."
           ]
         },
-        "If the sender already holds a valid address and rkey for the destination, as with some static tensor buffers, it skips steps 1 and 2.",
-        {
-          "type": "note",
-          "label": "Figure",
-          "text": "Paper Fig. 6: the large-message exchange (https://arxiv.org/html/2610.12815v2/write-2.svg). Credit: Huang et al., arXiv:2610.12815."
-        },
-        "Cut into 4 KB fragments, our Push's last 4 KB still goes straight into the destination buffer, at offset 16 KB. The \"immediate\" part is a 32-bit value that makes the receiver's NIC raise a completion, and that notification uses up a posted receive. The payload never touches the receive buffer.",
-        "FaRM and HERD instead poll a flag in the buffer and wait for it to change. But with relaxed-ordering memory regions, writes can land out of order, so a visible flag doesn't prove the payload arrived. A completion on the same connection does guarantee the earlier writes are visible, and lets one I/O thread poll one shared completion queue instead of scanning flags.",
-        "So our Push gets split twice. ByteExpress cuts it into five 4 KB WRITEs, and the NIC cuts each WRITE into packets. The NIC could handle one 20 KB WRITE alone, but every fragment boundary gives ByteExpress a chance to let another socket send, or to hold the rest of the message back. In a synthetic test it still reaches roughly 96 to 97% of raw RC throughput at 100 and 200 Gbps.",
-        "All this costs a round trip before the first payload byte moves, unless the destination is already known."
+        "PFC works, but it's blunt. It can't pause just the traffic causing the trouble. Say the switch in front of our server tells the switch behind it to pause. That second switch may be sending traffic for a perfectly healthy server over the same link, and that stops too. Now the second switch starts filling up, and it may have to pause the machines behind it. Microsoft ran into serious versions of this in its own data centers.",
+        "DCQCN is supposed to step in before it gets that far. But it's a feedback loop, and feedback takes time. The queue has to build, the mark has to reach the server, and the warning has to travel back. In our example each trainer is done sending after 6.4 microseconds. If the warning takes longer than that, there's nothing left to slow down.",
+        "ByteDance ran into exactly this. DCQCN was too slow for their bursts, so the emergency stop kept going off. With only the hardware protections, links spent one second out of every thirty paused. And as we saw, the busiest trainers ended up behind TCP."
       ]
     },
     {
-      "heading": "Sharing One Connection",
+      "heading": "The rule that fixed it",
       "paragraphs": [
-        "Every RC connection costs the NIC state. The NIC caches each connection's context, and once the working set outgrows that cache it fetches context from host memory. eRPC measured ConnectX-5 read throughput falling about 50% at 5,000 connections (Kalia et al.). Under TCP, every Archon RPC channel had been its own connection.",
-        "ByteExpress shares one RC QP across all sockets going to the same remote address. A connection table maps each address to an engine, which owns that QP and its state.",
-        "Sharing creates head-of-line blocking, where a 1 MB message makes every small RPC behind it wait. So the engine cuts every message into fragments and serves sockets round-robin, one fragment per turn. With n active sockets and fragment size S, the scheduler selects at most (n−1)·S bytes from other sockets between two of your turns. That bounds scheduler delay, not end-to-end latency. In a synthetic test, a small flow sharing an engine with 8 large flows averaged roughly 710 µs without fragmentation and 27 µs with 4 KB fragments.",
+        "Both protections wait for a queue to form and then react. ByteDance wanted to keep the queue from getting that big to begin with, and the only one who can do that is the sender.",
+        "So each connection gets a window, a limit on how many bytes it can have in flight. A piece goes out only if it fits under the limit, and room opens up as earlier pieces are confirmed. (The paper doesn't spell out the bookkeeping, but this is the standard way to do it.) If you know TCP, this will look familiar. TCP limits bytes in flight too, but it keeps adjusting the limit as conditions change. ByteDance's stays fixed.",
+        "Go back to our eight trainers and give each one a 4 KB window. Now they can put 32 KB on the network at the start instead of 160. The other 128 KB waits in the trainers' own memory, where it isn't blocking anyone else's traffic.",
         {
-          "type": "note",
-          "label": "Figure",
-          "text": "Paper Fig. 13: small-flow latency as large flows share its engine (https://arxiv.org/html/2610.12815v2/small-flow.svg). Credit: Huang et al., arXiv:2610.12815."
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig6_incast.png",
+          "alt": "Eight trainers sending to one server, with data queued in the switch or waiting in the trainers",
+          "caption": "The same eight Pushes. The data still has to wait, but now it waits somewhere harmless."
         },
-        "The engine posts from a preallocated ring of WRs as deep as the send queue (32 in the paper's example), so it can never over-post. Prepared WRs go to the NIC in one ibv_post_send() with only the last one signaled, which means one doorbell and one completion per batch.",
-        "Each engine belongs to one I/O thread, so two I/O threads never need to lock the same engine. ByteDance still found threads waiting on locks. With eight I/O threads, the synthetic 512-byte message rate fell from about 17 million per second at 8 QPs to 11.8 million at 256. The verbs library had spin locks inside ibv_post_send(), guarding structures it shared across QPs owned by different threads.",
-        "ByteExpress knew only one thread would ever touch each engine. The library didn't. Giving each I/O thread its own thread domain (ibv_alloc_td) told it so, and 256 QPs went back up to about 16.6 million. The threads still share one protection domain, the scope that decides which registered memory a QP may use, so any thread can use any buffer. At 8 QPs, though, the fix reads slightly slower, 15.3 against 17.0 million.",
-        "Smaller fragments interleave more fairly but cost throughput. In a synthetic test, about 2 KB fragments filled a 25 Gbps link from one QP, while 100 Gbps needed more than 8 KB to get near line rate."
+        "These eight Pushes don't finish any sooner. The server's link needs the same time to take in 160 KB either way. The gain is that data waiting in a trainer can't trigger a pause, so it doesn't hold up everyone else's traffic, or the next burst.",
+        "ByteDance tested this in a synthetic setup, with a machine pulling data from many servers at once. They counted how many servers it took to set off the emergency stop. With no window it took 63. With a 16 KB window it took 273, with 8 KB it took 567, and with 4 KB it took 1,218. They also watched a bystander, a flow that shared the network but wasn't part of the burst. It got about 3 Gbps with no window and about 23 with the 4 KB one. The 16 KB window didn't help the bystander at all, so the size clearly matters.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig7_window.png",
+          "alt": "Bar charts of servers before a pause and bystander speed, for no window, 16 KB, 8 KB and 4 KB windows",
+          "caption": "Smaller windows helped on both counts, but 16 KB wasn't small enough for the bystander."
+        },
+        "ByteDance isn't alone in finding this. Another group simulated ten bursts on a much faster network, with 19 to 60 senders each, and compared a big starting window against a smaller one tuned for bursts. With the smaller one, the slowest transfer finished about 3 times faster. Their window keeps adjusting after the start, so it isn't the same rule, but it's the same idea.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/chart_pcm.png",
+          "alt": "Bar chart of speedup from a smaller starting window across ten incast configurations, between about 2 and 4 times",
+          "caption": "Speedup from the smaller starting window in each of the ten bursts. Source: Figure 2a, cropped, from PCM (https://arxiv.org/abs/2610.13130), CC BY 4.0 (https://creativecommons.org/licenses/by/4.0)."
+        }
       ]
     },
     {
-      "heading": "Making Sure the Receiver Has Room",
+      "heading": "Picking the size",
       "paragraphs": [
-        "A SEND or a WRITE_WITH_IMM uses up one posted receive at the peer, and a plain WRITE uses none. Run out, and you get the RNR retries and errors from earlier.",
-        "So ByteExpress keeps credits per connection, counting receives the peer has posted that the sender hasn't used yet. Each SEND or WRITE_WITH_IMM spends one, and at zero the sender waits.",
-        "Say the PS posts 32 receives, an illustrative depth. The trainer starts with 32 credits, exchanged at setup, and after 16 SENDs it's down to 16. ByteDance replenishes half the receive queue at a time, so the PS reposts those 16 in one ibv_post_recv() and sends back a credit update worth 16. It still has 16 receives posted while that update travels. The trainer's count is conservative, though. Until the update lands, it thinks it has 16 left even if all 32 buffers are ready, and a very late update can stall a sender when nothing is actually full.",
-        "ByteExpress also supports a shared receive queue (SRQ), one pool of receives per I/O thread that every connection draws from. It's tempting, because per-connection receive memory grows as connections × queue depth × buffer size. But per-peer credits stop meaning anything when every peer drains the same pool. In SRQ mode ByteExpress uses bigger queues and tuned RNR retries, which makes RNR rarer without bounding any one peer.",
-        "A credit tells you there's a posted receive at the other end. It tells you nothing about the switch queues in between."
+        "So why not make the window tiny? Because a sender that has filled its window has to sit and wait for confirmations. Say those take 4 microseconds to come back (another made-up number, since ByteDance doesn't share theirs). To keep a 25 Gbps link busy for that long, you need 12.5 KB in flight. With a 4 KB window you'd top out around 8 Gbps. Eight trainers sharing one server can still fill its link between them, but one trainer on its own would be crawling.",
+        "If you make it too big, it stops protecting you. And even a good window only limits each connection, so the total still grows as trainers join. Sixty-four of them with 4 KB each can put 256 KB in flight.",
+        "So the right size depends on your messages and how many machines send at once. ByteDance sets it by hand for each workload, and doesn't publish the values. That works for them because training traffic looks much the same from one hour to the next. On traffic that changes a lot, a fixed number would be a much riskier bet."
       ]
     },
     {
-      "heading": "When Every Trainer Pushes at Once",
+      "heading": "What it did in production",
       "paragraphs": [
-        "Now picture eight trainers, each with a 20 KB Push for the same PS, destination addresses in hand and credits to spare. They start writing at the same instant over 25 Gbps links. Ignoring headers and other traffic, the illustrative arithmetic goes like this:",
-        {
-          "type": "bullets",
-          "items": [
-            "One 20 KB message takes 20,000 × 8 bits ÷ 25 Gbps = 6.4 µs to put on the wire.",
-            "Eight of them offer 160 KB.",
-            "In those 6.4 µs, the PS's link drains about 20 KB.",
-            "So up to 140 KB has to wait somewhere, typically at the switch port in front of the PS."
-          ]
-        },
-        "Every trainer behaved reasonably, and every credit check passed.",
-        "ByteDance already had two brakes for that queue. DCQCN is a feedback loop. A switch whose queue passes a threshold sets a congestion mark (ECN) on packets, the receiver's NIC sends a notification back, and the sender's NIC cuts its rate (Zhu et al., §3.1). PFC is the emergency stop. When a switch's incoming queue crosses a configured threshold, with headroom left for bytes already on the wire, the switch pauses the upstream port for that traffic class, trying to stop incoming traffic before its buffers overflow.",
-        "A pause is blunt. Suppose traffic for PS1 and PS2 shares a link between two switches. PS1 gets overwhelmed, and the downstream switch pauses that link's RDMA traffic. Traffic to PS2 stops too, even though PS2 is perfectly healthy. Meanwhile packets keep arriving at the upstream switch, and if its buffers fill far enough, it sends pause frames to its own neighbors.",
-        "Both brakes react to a queue that already exists. In our example each message is fully on the wire within 6.4 µs, so any feedback slower than that can only slow the next message. In ByteDance's deployment, DCQCN alone didn't react fast enough to the incasts it hit. With hardware control alone, links spent 1 second of every 30 paused while NICs logged about 3,000 NAKs, their loss signal, over the same stretch.",
-        "So ByteExpress limits what can be outstanding instead of waiting on feedback. Rather than move the whole transport into software as eRPC does, it keeps RC's hardware reliability and gives each engine a configurable bound on bytes in flight (Cwnd in the paper's experiments), applied together with fragmentation. The paper doesn't spell out the bookkeeping. Most likely a fragment goes out only if it fits under the bound, and completions free room.",
-        "With a 4 KB window, our eight trainers can initially post 32 KB between them. The other 128 KB stays at the senders until window space opens up, where it can't trigger a pause, though it can still delay other requests sharing those engines. How much ends up queued at the switch depends on how fast completions come back and what else is using the link.",
-        "Each control now guards one thing. The window limits how much each engine has outstanding, DCQCN sets each sender's rate, and PFC protects switch buffers as a last resort.",
-        "With N engines and a window of W bytes each, N × W bounds what that set of engines has outstanding at once. It doesn't bound aggregate traffic as N grows. Sixty-four trainers with 4 KB windows can still have 256 KB in flight. Windows are static, set by hand per workload from message sizes and incast scale. The authors say training traffic was stable enough for that, and don't publish the production values.",
-        "Set the window too small and a lone connection can't fill its link. Say a connection gets its window space back 4 µs after posting a WRITE, an illustrative delay since ByteDance doesn't publish one. At 25 Gbps it needs 12.5 KB outstanding to keep the link busy (25 billion bits per second × 4 millionths of a second ÷ 8). A 4 KB window caps it at about 8 Gbps. Eight connections sharing one destination link could still keep that link busy between them, which is exactly the incast case.",
-        "Set it too large and it binds less than you'd think. A 50 KB window fits almost every individual training message. But three sockets sharing an engine can each have a 20 KB Push ready, which puts 60 KB in line for 50 KB of room. How often the window binds depends on how much work the sockets have outstanding together.",
-        "ByteDance tested three window sizes in a synthetic incast. The number of servers that could join before PFC fired was 63 with no window, 273 with 16 KB, 567 with 8 KB and 1,218 with 4 KB (Table 4), though the paper warns this isn't a universal PFC-free limit. The same setup tracked a victim flow, unrelated traffic sharing the fabric, in the role PS2 played above. Going from no window to 4 KB took the victim from roughly 3.2 to 22.9 Gbps, worker bandwidth from 12.6 to 18.3 Gbps, and Fetch P99 (the paper's \"Pull\") from 90.6 to 38.5 µs. At 16 KB the victim reads slightly below no window, about 2.75 Gbps, which the paper doesn't explain.",
-        {
-          "type": "note",
-          "label": "Figure",
-          "text": "Paper Fig. 14: the synthetic incast topology (https://arxiv.org/html/2610.12815v2/simulation.svg), Fig. 15a: worker and victim bandwidth by window (https://arxiv.org/html/2610.12815v2/worker-victim.svg) and Fig. 15b: Pull latency by window (https://arxiv.org/html/2610.12815v2/pull-lat.svg). Credit: Huang et al., arXiv:2610.12815."
-        },
-        "Table 4 is synthetic. The production numbers come from one training job with 124 PSs and 346 trainers. They cover its busiest trainers, against the kernel TCP ByteDance had deployed, with TCP and RDMA on separate clusters and no observation interval given (Table 7):",
+        "Here's the full comparison, for the busiest trainers in that one job:",
         {
           "type": "table",
           "headers": [
             "P99 latency or signal",
             "Kernel TCP",
-            "RDMA, hardware control",
-            "RDMA, hardware + window"
+            "RDMA, hardware protection only",
+            "RDMA + window"
           ],
           "rows": [
             [
@@ -426,128 +475,67 @@ export const article = {
               "338 ms"
             ],
             [
-              "PFC pause",
+              "Time paused",
               "n/a",
               "1 s per 30 s",
-              "none reported"
-            ],
-            [
-              "Loss signal",
-              "1 to 4% TCP loss",
-              "3K NAKs per 30 s",
               "none reported"
             ]
           ]
         },
-        "Against TCP, P99 Push is 74% lower (3.84×) and Fetch 48% lower. Against the hardware-only column it's 4.18× for Push and 3.08× for Fetch, the closest the paper gets to isolating the window. Both RDMA columns keep DCQCN and PFC, and the paper describes the third as adding the window, without saying nothing else changed. TCP loss and RDMA NAKs aren't directly comparable, and no pauses during the observation interval means the emergency brake wasn't pulled, not that there was no congestion.",
-        "Our arithmetic shows why limiting outstanding work cuts queue buildup, but not the size of the gap. Once the eight senders stop, the whole 140 KB queue drains in about 45 µs (140,000 × 8 bits ÷ 25 Gbps), so one isolated burst can't produce a second of P99. ByteDance reports sustained pauses and thousands of NAKs, but doesn't break down the 852 ms gap between the two RDMA columns."
+        "With the window, Push is 74% below TCP and Fetch is 48% below. Compared with RDMA on its own, Push is about 4 times faster and Fetch about 3 times. And they saw no pauses while they were watching.",
+        "I wouldn't read this as \"the window is worth exactly 74%.\" TCP and RDMA ran on different clusters, and the paper doesn't say whether anything else changed between the two RDMA setups. Our little example can't explain a gap that big either. Its 140 KB queue would drain in about 45 microseconds, and we're looking at 852 milliseconds between the two RDMA columns. In production, bursts keep coming and pauses spread, and the paper doesn't break down how that adds up. It also doesn't explain why TCP, facing the same kind of crowd, did better than plain RDMA. What it does show is that the hardware protections weren't enough by themselves, and with a sender-side limit on top, the tail came down hard.",
+        "That covers every job we said the kernel was doing. Let's put them together."
+      ]
+    },
+    {
+      "heading": "The Whole Trip",
+      "paragraphs": [
+        "Here's our 20 KB Push from start to finish. ByteDance doesn't publish its settings, so let's use 4 KB pieces and an 8 KB window.",
+        {
+          "type": "bullets",
+          "items": [
+            "1. The trainer calls Push. The update is already sitting in bemalloc memory, so there's nothing to register. (Job 1)",
+            "2. ByteExpress finds the shared connection to that server. (Job 2)",
+            "3. It SENDs the note asking for 20 KB of space. That costs one credit. (Job 3)",
+            "4. The server allocates the space and SENDs back an address, which costs the server one of its own credits.",
+            "5. The trainer WRITEs pieces 1 and 2. That's 8 KB in flight, so the window is full. (Job 4)",
+            "6. Piece 3 has to wait. It doesn't even need a credit, since a plain WRITE doesn't use up a receive. The window is what's holding it back.",
+            "7. The server's NIC confirms the first two pieces, and pieces 3 and 4 go out.",
+            "8. After those are confirmed, piece 5 goes out as the special WRITE that notifies the server. That costs a second credit.",
+            "9. The server hands the finished 20 KB to the application. It was never copied along the way."
+          ]
+        },
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig8_push.png",
+          "alt": "Sequence of one 20 KB Push with trainer credits and data in flight at each step",
+          "caption": "Credits and the window move separately. Piece 3 is waiting on the window, and credits have nothing to do with it."
+        },
+        "If other channels are using the connection, their pieces go in between ours, and everybody shares the same window."
       ]
     },
     {
       "heading": "When a Server Dies",
       "paragraphs": [
-        "The NIC can retransmit a packet, but it can't pick another replica or decide whether an RPC is safe to retry. So recovery lives in Archon.",
-        "ByteExpress catches connection errors through completions and verbs return codes, plus a keepalive. Each engine periodically sends its peer an increasing sequence number, and if the peer's number stops moving past a timeout, the engine enters an error state, tells Archon and reclaims its resources. That catches kernel panics and power loss, which never produce a clean error.",
-        "Archon keeps separate connection and request timeouts (10 ms and 40 ms in the paper's example), and decides whether to retry a request that times out. When a connection fails, it works down a list:",
+        "That whole trip assumed the server stayed up. With this many machines, sooner or later one won't.",
+        "The NIC will resend a lost packet, but that's as far as it goes. It has no idea that another server holds a copy of the same parameters, or whether it's safe to send the same update twice. Those decisions need to know what the message was for, so they belong to Archon, the RPC framework that sits on top of ByteExpress.",
+        "ByteExpress's part is noticing the problem. A machine that loses power doesn't say goodbye, so each side regularly sends the other a number that keeps going up. If the number stops moving for too long, ByteExpress marks the connection dead, cleans up, and tells Archon.",
+        "Archon then works down a list:",
         {
           "type": "bullets",
           "items": [
-            "1. Try another network path through a different NIC port.",
-            "2. If that doesn't fix it, switch to a nearby replica. Each replica holds all the shards and sits in a different mini-pod, a separate section of the network.",
-            "3. If RDMA still isn't working, fall back to TCP, which in the reported deployment restored high throughput within a minute."
+            "1. Try a different network path to the same server.",
+            "2. If that doesn't work, switch to a nearby copy of the server. The copies sit in different parts of the data center so they don't all fail together.",
+            "3. If RDMA still isn't working, go back to TCP. ByteDance says this gets throughput back up within a minute."
           ]
         },
-        "As the paper puts it, \"Reliable transport is only one part of service availability.\"",
-        "Retries carry a risk the paper leaves open. If a PS applies your update and dies before you hear back, retrying the Push could apply it twice, and the paper doesn't say how the application handles that. TCP also has to stay deployed and tested as a live path."
+        "Resending a Push has a catch. If the server applied your update and died before telling you, sending it again applies it twice. The paper points out that this is up to the application, and doesn't say how theirs handles it."
       ]
     },
     {
-      "heading": "One Push, End to End",
+      "heading": "Does It Help Outside Training?",
       "paragraphs": [
-        "Here's our 20 KB Push with everything in place. ByteDance doesn't publish production settings, so assume the Push takes the large-message path, fragments are 4 KB, and the engine's window is 8 KB.",
-        {
-          "type": "bullets",
-          "items": [
-            "1. A trainer thread calls Push on an Archon socket, and the connection table maps the PS's address to its engine.",
-            "2. The update already sits in a bemalloc buffer, registered when its block was mapped, so nothing registers on this path.",
-            "3. The engine SENDs the write request with the length. It lands in a receive the PS posted, so it costs one trainer credit.",
-            "4. The PS's I/O thread polls its completion queue and finds the request. ByteExpress allocates 20 KB with bemalloc and SENDs back the address and rkey, which lands in a trainer receive and costs one PS credit. That's the round trip.",
-            "5. The scheduler prepares fragments 1 and 2 as WRITEs to p and p+4K, each just an address and a length, with no copy. That's 8 KB outstanding, the whole window. Both go out in one ibv_post_send(), with only fragment 2 signaled.",
-            "6. The trainer still has credits, but fragment 3 has to wait. Credits track the PS's receives, the window tracks bytes in flight, and the window is full.",
-            "7. Fragment 2's completion arrives from the trainer's own NIC, covering both fragments, and frees the window. The PS's CPU hears nothing, since plain WRITEs use no receives. Fragments 3 and 4 go out the same way.",
-            "8. Once their completion arrives, fragment 5 goes to p+16K as a WRITE_WITH_IMM. It costs a second trainer credit and raises a completion at the PS, which also guarantees fragments 1 to 4 are visible.",
-            "9. Fragment 5's completion reaches the trainer, and the window is empty again.",
-            "10. The PS hands the contiguous 20 KB buffer to the Archon handler with no reassembly copy. Any thread can free it later.",
-            "11. Credits come back in batches, half a receive queue at a time."
-          ]
-        },
-        "If other sockets share this engine, round-robin slots their fragments between ours, and they draw on the same window.",
-        {
-          "type": "table",
-          "headers": [
-            "Step",
-            "Trainer credits spent",
-            "PS credits spent",
-            "Payload outstanding"
-          ],
-          "rows": [
-            [
-              "Write request (SEND)",
-              "1",
-              "0",
-              "0"
-            ],
-            [
-              "Write response (SEND)",
-              "0",
-              "1",
-              "0"
-            ],
-            [
-              "WRITE fragments 1–2",
-              "0",
-              "0",
-              "8 KB"
-            ],
-            [
-              "Completion for 1–2",
-              "0",
-              "0",
-              "0"
-            ],
-            [
-              "WRITE fragments 3–4",
-              "0",
-              "0",
-              "8 KB"
-            ],
-            [
-              "Completion for 3–4",
-              "0",
-              "0",
-              "0"
-            ],
-            [
-              "Fragment 5 (WRITE_WITH_IMM)",
-              "1",
-              "0",
-              "4 KB"
-            ],
-            [
-              "Completion for 5",
-              "0",
-              "0",
-              "0"
-            ]
-          ]
-        },
-        "The last column counts payload only, and the order in which the scheduler checks WR slots, credits and window is a reconstruction. Our Push uses two trainer credits, one PS credit, one metadata round trip and three batches of payload WRITEs, with at most 8 KB of payload outstanding."
-      ]
-    },
-    {
-      "heading": "The Inference Numbers",
-      "paragraphs": [
-        "ByteDance also measured Toutiao's recommendation service during its busiest hour, 9 to 10 PM, with 300 PSs and 124 rankers on the same 25 Gbps NICs, comparing the two stacks at what the paper calls matched loads:",
+        "So far, all the production numbers have come from training, which is a rough environment with big bursts. ByteDance also runs this system for live recommendations, where one user request turns into lots of small fetches and the user is waiting on the slowest. They measured Toutiao, their news app, during its busiest hour, 9 to 10 PM:",
         {
           "type": "table",
           "headers": [
@@ -558,53 +546,43 @@ export const article = {
           ],
           "rows": [
             [
-              "Mean PS fetch latency",
+              "Average fetch",
               "12.6 ms",
               "8.1 ms",
-              "−35.7%"
+              "35.7% lower"
             ],
             [
-              "P99 PS fetch latency",
+              "P99 fetch",
               "63.1 ms",
               "35.5 ms",
-              "−43.7%"
+              "43.7% lower"
             ],
             [
               "Total CPU",
               "57.45%",
               "51.31%",
-              "−10.7% relative"
-            ],
-            [
-              "Interrupt (softirq) CPU",
-              "1.70%",
-              "0.16%",
-              "about 10.6× lower"
+              "10.7% lower"
             ]
           ]
         },
-        "The gap is a peak-hour effect, and off-peak the curves nearly converge. It's PS fetch latency, not end-to-end recommendation latency, and the paper reports no dollar or server savings.",
-        {
-          "type": "note",
-          "label": "Figure",
-          "text": "Paper Fig. 16: TCP vs RDMA fetch latency over about 22 hours of production (https://arxiv.org/html/2610.12815v2/fig/real-world/ps-latency-toutiao-v2.jpg). Credit: Huang et al., arXiv:2610.12815. The dashboard shows one-minute samples, not the table's hourly values."
-        }
+        "The CPU savings are smaller than you might expect after all that talk about copying. Most of the CPU was running the application itself, and RDMA doesn't touch that. The latency gains also show up mainly under load. Overnight the two are nearly the same."
       ]
     },
     {
-      "heading": "Where it Fails",
+      "heading": "What to Know Before You Copy This",
       "paragraphs": [
+        "I like this paper a lot, but there are a few gaps to keep in mind:",
         {
           "type": "bullets",
           "items": [
-            "No allocator number: bemalloc has no production ablation, no zero-copy on/off test, and no CPU breakdown for registration, allocation, copies or posting.",
-            "Hardware: Production ran on 25 Gbps ConnectX-5, and the paper's timeline (fleet scale by January 2022, over two years in production) suggests the data is several years old. Fragment and window needs change at 100 and 200 Gbps.",
-            "Baselines: Deployed kernel TCP, not tuned TCP, user-space TCP or eRPC in production. Training compared separate TCP and RDMA clusters over an unreported interval.",
-            "Chart readings: The synthetic message latency, the 96 to 97% throughput, the small-flow, thread-scaling and victim-flow numbers, and the 34% memory gap are our readings of the paper's charts, not printed values.",
-            "Code: The paper doesn't mention releasing any, so you can't check the parts it leaves out."
+            "You can't tell how much bemalloc helped: It's never tested alone in production. In small benchmarks it runs about as fast as the allocator it's built on, which is good news, but the production gains belong to the whole system.",
+            "TCP wasn't necessarily at its best: They compared against the TCP setup they already had. The paper says it's an open question how much a tuned one would close the gap.",
+            "The hardware is older: Everything in production ran at 25 Gbps. Faster networks need bigger pieces, and probably different windows too.",
+            "The most important setting is a manual one: The window is tuned by hand, and the paper only says it depends on message sizes and how many machines send at once.",
+            "Some numbers are read off charts: That includes the thread-lock results, the small-flow test, the bystander flow and the 5 microsecond message. Treat those as approximate."
           ]
         },
-        "To recap: ByteDance's trainers could check that a parameter server had somewhere to put their updates. All 346 of them could pass that check and still overwhelm the network between them. So ByteExpress tracks the two separately. Credits count the receives the other end has posted, and the send window limits how much data is outstanding. TCP draws the same line between its receive window and its congestion window. A receiver can have room for your message while the network has no room for everyone's messages."
+        "To recap: RDMA gets its speed by skipping the kernel, which leaves you with the kernel's old jobs. ByteDance rebuilt them one at a time, with an allocator that keeps memory ready for the NIC, connections that take turns, credits for the receiver's buffers, and a window for the network. Most of that work is about the two machines at either end. The window is about everyone else on the network, and once it was added, their busiest trainers went from slightly behind TCP to a P99 74% lower."
       ]
     },
     {
@@ -615,15 +593,12 @@ export const article = {
           "items": [
             "Huang et al., Deploying RDMA for Distributed Inference and Training at Scale, 2026: https://arxiv.org/abs/2610.12815",
             "Cai et al., SIGCOMM 2021, where Linux TCP spends CPU: https://www.cs.cornell.edu/~qizhec/paper/tcp_2021.pdf",
-            "RoCE overview: https://en.wikipedia.org/wiki/RDMA_over_Converged_Ethernet",
+            "NP-RDMA, registration cost: https://arxiv.org/pdf/2310.11062",
+            "Woodall et al., 2006, registration caches: https://icl.utk.edu/files/publications/2006/icl-utk-486-2006.pdf",
+            "eRPC, NSDI 2019: https://www.usenix.org/system/files/nsdi19-kalia.pdf",
             "Guo et al., SIGCOMM 2016, RDMA over commodity Ethernet at scale: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/11/rdma_sigcomm2016.pdf",
             "Zhu et al., SIGCOMM 2015, DCQCN: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/08/dcqcn-sigcomm15.pdf",
-            "Kong et al., NSDI 2023, RDMA performance isolation: https://www.usenix.org/system/files/nsdi23-kong.pdf",
-            "NVIDIA RDMA programming manual: https://docs.nvidia.com/rdma-aware-networks-programming-user-manual-1-7.pdf",
-            "NP-RDMA, registration cost: https://arxiv.org/pdf/2310.11062",
-            "FaRM, NSDI 2014: https://www.usenix.org/system/files/conference/nsdi14/nsdi14-paper-dragojevic.pdf",
-            "Woodall et al., 2006, registration caches: https://icl.utk.edu/files/publications/2006/icl-utk-486-2006.pdf",
-            "eRPC, NSDI 2019: https://www.usenix.org/system/files/nsdi19-kalia.pdf"
+            "PCM, Programmable Congestion Management for Terabit RDMA NICs, 2026: https://arxiv.org/abs/2610.13130"
           ]
         },
         "Study RDMA Queue Pair & Work Request for the verbs objects, Slab Allocator Size Classes for how allocators carve up blocks, RoCE PFC, ECN & DCQCN for the two hardware brakes, and TCP Congestion Control for the same split between receiver room and network room."
