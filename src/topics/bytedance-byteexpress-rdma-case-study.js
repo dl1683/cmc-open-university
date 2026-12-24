@@ -224,8 +224,8 @@ export const article = {
         "Then ByteDance added a rule in software, a limit on how many bytes each connection can have in flight at once. P99 dropped to 268 milliseconds, 74% below TCP (Huang et al., Table 7).",
         {
           "type": "image",
-          "src": "./assets/bytedance-rdma/fig1_p99.png",
-          "alt": "Bar chart of P99 Push and Fetch latency on TCP, RDMA with hardware protection only, and RDMA with a window",
+          "src": "./assets/bytedance-rdma/fig0_p99.png",
+          "alt": "Bar chart: P99 Push and Fetch latency on TCP, RDMA with hardware protection only, and RDMA with a window",
           "caption": "The red bars are the surprise. RDMA alone was slower than TCP on both."
         },
         "So why would a faster network make things worse, and why would sending less at a time help? The answer starts with the operating system. When you use TCP, the kernel does a lot of work you never see, and that work is what makes it slow. RDMA skips the kernel, which gets rid of the slowness. But some of that work was important, and now it's your problem.",
@@ -275,12 +275,18 @@ export const article = {
         },
         "That last copy is expensive. In a 2021 study on 100 Gbps hardware, one CPU core could handle about 42 Gbps, and roughly half of the receiver's CPU time went into copying.",
         "RDMA cuts all of this out. The NIC runs the protocol itself and writes incoming data directly into the application's memory, with no interrupt per packet and no copy. The CPU just asks for transfers and checks when they're done.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig1_stack.png",
+          "alt": "Two stacks side by side: TCP through the operating system kernel, and RDMA through ByteExpress to the network card",
+          "caption": "The big red box is what RDMA gets rid of. The green one is what ByteDance had to write."
+        },
         "But the kernel was doing more than those four steps show. It always had a buffer ready, so data could show up at any time. It kept track of every connection in ordinary memory, where there's plenty of room. It told senders how much space the receiver had left. And it slowed senders down when the network got crowded.",
         "Take the kernel away and each of those jobs needs a new owner. The NIC picks up some of the work, and the rest lands on ByteExpress.",
         {
           "type": "image",
           "src": "./assets/bytedance-rdma/fig2_jobs.png",
-          "alt": "Four jobs the kernel did on TCP and what ByteExpress does for each on RDMA",
+          "alt": "The four jobs the kernel did on TCP and what ByteExpress does for each on RDMA",
           "caption": "This is the map for the rest of the article. We're going top to bottom."
         },
         "The first job on that list is the most basic one. Before a single byte can arrive, it needs somewhere to go."
@@ -335,7 +341,7 @@ export const article = {
         {
           "type": "image",
           "src": "./assets/bytedance-rdma/fig4_landing.png",
-          "alt": "Comparison of TCP, SEND, WRITE and WRITE with notification by who picks the destination and who is told",
+          "alt": "TCP, SEND, WRITE and notifying WRITE compared by who picks the destination and who is told",
           "caption": "Who picks the destination, and who gets told. Keep an eye on which ones use up a posted receive, because that comes back later."
         },
         "You might wonder why the server doesn't just watch the end of the buffer and wait for it to change. Some earlier systems did that. But certain memory settings let the NIC's writes land out of order, so the end can change before the middle has arrived. The notification only comes once everything before it is visible.",
@@ -346,14 +352,21 @@ export const article = {
       "heading": "Job 2: Managing Connections",
       "paragraphs": [
         "Fetch and Push are RPCs, or remote procedure calls, which are function calls that run on another machine. ByteDance's RPC framework sends them through channels, and it keeps several requests going at once. On TCP, every channel got its own connection. That's a comfortable way to work. Channels don't get in each other's way, and the kernel has all of main memory to keep track of them.",
-        "On RDMA, the NIC does the tracking, and it has far less room. It keeps connection details in a small cache on the card. With too many connections, the details stop fitting, and the NIC has to keep fetching them from main memory in the middle of sending. An earlier study saw read throughput drop by about half at 5,000 connections.",
+        "On RDMA, the NIC does the tracking, and it has far less room. It keeps connection details in a small cache on the card. With too many connections, the details stop fitting, and the NIC has to keep fetching them from main memory in the middle of sending.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/photo_nic.jpg",
+          "alt": "Dual-port InfiniBand network card with a large heatsink",
+          "caption": "An RDMA network card. It's an older member of the ConnectX family that ByteDance uses. Photo: Dmitry Nosachev (https://commons.wikimedia.org/wiki/File:Supermicro_AOC-UIBQ-M2_dual_port_InfiniBand_HCA.jpg), CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0)."
+        },
+        "An earlier study saw read throughput drop by about half at 5,000 connections.",
         "So ByteExpress uses one connection per remote address, and every channel going there shares it. That solves the cache problem and creates a new one.",
         "Say one channel sends a 1 MB message, and right behind it another channel has a tiny request. On separate connections they'd go out side by side. On a shared one, the tiny request waits for the whole megabyte.",
         "Cutting messages into pieces fixes this. ByteExpress goes around the channels in turn and sends one piece from each, so the small request waits for a few pieces instead of a megabyte. In ByteDance's test, a small flow sharing with eight large ones averaged about 710 microseconds without this and 27 with it.",
         {
           "type": "image",
           "src": "./assets/bytedance-rdma/fig5_hol.png",
-          "alt": "A tiny request stuck behind a 1 MB message, then going second once the message is cut into pieces",
+          "alt": "A tiny request stuck behind a 1 MB message, then going second once messages are cut into pieces",
           "caption": "The tiny request no longer waits for the whole megabyte."
         },
         "Smaller pieces make sharing fairer, but each one adds overhead. The faster the link, the more pieces per second you need to fill it, so that overhead starts to matter. Pieces of 2 KB were enough to fill a 25 Gbps link in their tests. A 100 Gbps link needed more than 8 KB.",
@@ -379,7 +392,14 @@ export const article = {
         "Each trainer needs 6.4 microseconds to put its 20 KB on the wire. In that time, 160 KB heads for the server. The server's own link can only take 20 KB in the same 6.4 microseconds, so up to 140 KB has to wait somewhere. It waits inside the network, in the switch in front of the server.",
         "The server has room for all of it. The switch is where it piles up, and credits can't see the switch.",
         "On TCP, the kernel watches for signs of crowding, like lost packets, and sends less when it sees them. RDMA leaves the kernel out, so something else has to do it.",
-        "RDMA networks do come with protection, and it helps to know where it came from. RDMA grew up on InfiniBand, a special network for supercomputers. When companies moved it to ordinary Ethernet, they ran into a mismatch. Ethernet switches drop packets when they fill up, and RDMA's hardware handles drops badly. So the industry added two protections:",
+        "RDMA networks do come with protection, and it helps to know where it came from. RDMA grew up on InfiniBand, a special network for supercomputers, with its own switches and cables.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/photo_switch.jpg",
+          "alt": "InfiniBand switch with three thick cables plugged in",
+          "caption": "An InfiniBand switch. Photo: ChrisDag (https://commons.wikimedia.org/wiki/File:Infiniband_switch_%26_cables_%282717795166%29.jpg), CC BY 2.0 (https://creativecommons.org/licenses/by/2.0)."
+        },
+        "When companies moved it to ordinary Ethernet, they ran into a mismatch. Ethernet switches drop packets when they fill up, and RDMA's hardware handles drops badly. So the industry added two protections:",
         {
           "type": "bullets",
           "items": [
@@ -401,11 +421,24 @@ export const article = {
         {
           "type": "image",
           "src": "./assets/bytedance-rdma/fig6_incast.png",
-          "alt": "Eight trainers sending to one server, with data queued in the switch without a window and in the trainers with one",
+          "alt": "Eight trainers sending to one server, with data queued in the switch or waiting in the trainers",
           "caption": "The same eight Pushes. The data still has to wait, but now it waits somewhere harmless."
         },
         "These eight Pushes don't finish any sooner. The server's link needs the same time to take in 160 KB either way. The gain is that data waiting in a trainer can't trigger a pause, so it doesn't hold up everyone else's traffic, or the next burst.",
-        "ByteDance tested this in a synthetic setup, with a machine pulling data from many servers at once. They counted how many servers it took to set off the emergency stop. With no window it took 63. With a 16 KB window it took 273, with 8 KB it took 567, and with 4 KB it took 1,218. They also watched a bystander, a flow that shared the network but wasn't part of the burst. It got about 3 Gbps with no window and about 23 with the 4 KB one. The 16 KB window didn't help the bystander at all, so the size clearly matters."
+        "ByteDance tested this in a synthetic setup, with a machine pulling data from many servers at once. They counted how many servers it took to set off the emergency stop. With no window it took 63. With a 16 KB window it took 273, with 8 KB it took 567, and with 4 KB it took 1,218. They also watched a bystander, a flow that shared the network but wasn't part of the burst. It got about 3 Gbps with no window and about 23 with the 4 KB one. The 16 KB window didn't help the bystander at all, so the size clearly matters.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/fig7_window.png",
+          "alt": "Bar charts of servers before a pause and bystander speed, for no window, 16 KB, 8 KB and 4 KB windows",
+          "caption": "Smaller windows helped on both counts, but 16 KB wasn't small enough for the bystander."
+        },
+        "ByteDance isn't alone in finding this. Another group simulated ten bursts on a much faster network, with 19 to 60 senders each, and compared a big starting window against a smaller one tuned for bursts. With the smaller one, the slowest transfer finished about 3 times faster. Their window keeps adjusting after the start, so it isn't the same rule, but it's the same idea.",
+        {
+          "type": "image",
+          "src": "./assets/bytedance-rdma/chart_pcm.png",
+          "alt": "Bar chart of speedup from a smaller starting window across ten incast configurations, between about 2 and 4 times",
+          "caption": "Speedup from the smaller starting window in each of the ten bursts. Source: Figure 2a, cropped, from PCM (https://arxiv.org/abs/2610.13130), CC BY 4.0 (https://creativecommons.org/licenses/by/4.0)."
+        }
       ]
     },
     {
@@ -474,7 +507,7 @@ export const article = {
         },
         {
           "type": "image",
-          "src": "./assets/bytedance-rdma/fig7_push.png",
+          "src": "./assets/bytedance-rdma/fig8_push.png",
           "alt": "Sequence of one 20 KB Push with trainer credits and data in flight at each step",
           "caption": "Credits and the window move separately. Piece 3 is waiting on the window, and credits have nothing to do with it."
         },
@@ -564,7 +597,8 @@ export const article = {
             "Woodall et al., 2006, registration caches: https://icl.utk.edu/files/publications/2006/icl-utk-486-2006.pdf",
             "eRPC, NSDI 2019: https://www.usenix.org/system/files/nsdi19-kalia.pdf",
             "Guo et al., SIGCOMM 2016, RDMA over commodity Ethernet at scale: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/11/rdma_sigcomm2016.pdf",
-            "Zhu et al., SIGCOMM 2015, DCQCN: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/08/dcqcn-sigcomm15.pdf"
+            "Zhu et al., SIGCOMM 2015, DCQCN: https://www.microsoft.com/en-us/research/wp-content/uploads/2016/08/dcqcn-sigcomm15.pdf",
+            "PCM, Programmable Congestion Management for Terabit RDMA NICs, 2026: https://arxiv.org/abs/2610.13130"
           ]
         },
         "Study RDMA Queue Pair & Work Request for the verbs objects, Slab Allocator Size Classes for how allocators carve up blocks, RoCE PFC, ECN & DCQCN for the two hardware brakes, and TCP Congestion Control for the same split between receiver room and network room."
